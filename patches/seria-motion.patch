@@ -1,0 +1,205 @@
+diff --git a/src/characters/parseRig.ts b/src/characters/parseRig.ts
+index 9aea2cc..7a5b732 100644
+--- a/src/characters/parseRig.ts
++++ b/src/characters/parseRig.ts
+@@ -308,6 +308,19 @@ export function parseRigManifest(
+     if (typeof entry.clipBy === 'string' && entry.clipBy.length > 0) {
+       meta.clipBy = entry.clipBy;
+     }
++    if (entry.lidLineY !== undefined) {
++      meta.lidLineY = asNumber(entry.lidLineY, `parts[${idx}].lidLineY`);
++    }
++    if (entry.tipSwing !== undefined) {
++      const angle = asNumber(entry.tipSwing, `parts[${idx}].tipSwing`);
++      meta.tipSwing = Math.max(-0.5, Math.min(0.5, angle));
++    }
++    for (const key of ['torsoPinY', 'rootLockY'] as const) {
++      if (entry[key] === undefined) continue;
++      const pin = asPair(entry[key], `parts[${idx}].${key}`);
++      if (pin[1] <= pin[0]) throw new Error(`Invalid pin interval for ${id}`);
++      meta[key] = pin;
++    }
+     return meta;
+   });
+ 
+@@ -331,6 +344,9 @@ export function parseRigManifest(
+     `${canvasWidth}x${canvasHeight}`,
+     headPivot.join(','),
+     neckPivot.join(','),
++    ...parts.filter(p => p.torsoPinY || p.rootLockY).map(p => `pin:${p.id}:${p.torsoPinY}:${p.rootLockY}`),
++    ...parts.filter(p => p.lidLineY !== undefined).map(p => `lid:${p.id}:${p.lidLineY}`),
++    ...parts.filter(p => p.tipSwing !== undefined).map(p => `swing:${p.id}:${p.tipSwing}`),
+     bust ? `${bust.left.join(',')}|${bust.right.join(',')}|${bust.radius.join(',')}|${bust.amount}` : 'nobust',
+     parts.map((p) => `${p.id}:${p.zIndex}:${p.bounds.x},${p.bounds.y},${p.bounds.w},${p.bounds.h}:${p.pivot[0].toFixed(1)},${p.pivot[1].toFixed(1)}:${p.meshCols}x${p.meshRows}:${p.src}:${p.clipBy ?? ''}`).join('|'),
+   ].join('#');
+diff --git a/src/engine/webglRenderer.ts b/src/engine/webglRenderer.ts
+index d8569f5..6958c8e 100644
+--- a/src/engine/webglRenderer.ts
++++ b/src/engine/webglRenderer.ts
+@@ -1243,7 +1243,7 @@ export class Live2DWebGLRenderer {
+           isTailGlow: meta.id.includes('whale_tail_glow'),
+           isSkirtPanel: meta.id.startsWith('skirt_panel_'),
+           isSkirtRibbon: meta.id.startsWith('skirt_ribbon_'),
+-          hashPhase: classified.isExactId ? 0 : hashIdToPhase(meta.id),
++          hashPhase: classified.isExactId || meta.tipSwing !== undefined ? 0 : hashIdToPhase(meta.id),
+           rootX,
+           rootY,
+           texture: tex,
+@@ -1470,6 +1470,11 @@ export class Live2DWebGLRenderer {
+     this.rotate2DInPlace(nx, ny, this.fBodyPivotX, this.fBodyPivotY, rollTheta);
+   }
+ 
++  private lapelShift(u: number, v: number, sway: number): number {
++    const spread = (u - 0.5) * (this.fBreath * 7.8 + Math.abs(this.fBx) * 3.5) * (0.35 + v * 0.65);
++    return spread + sway * 7 * v * Math.sqrt(v);
++  }
++
+   private applyHeadTransformInPlace(
+     x: number,
+     y: number,
+@@ -1711,7 +1716,11 @@ export class Live2DWebGLRenderer {
+     let sparkleBoost = 0;
+ 
+     const isLeftPart = part.sideSign >= 0;
+-    const eyeClosedF = isLeftPart ? this.fClosedFactorL : this.fClosedFactorR;
++    const lid = part.meta.lidLineY;
++    const openAmount = isLeftPart ? openL : openR;
++    const eyeClosedF = lid === undefined
++      ? (isLeftPart ? this.fClosedFactorL : this.fClosedFactorR)
++      : Math.max(0, Math.min(1, (0.24 - openAmount) / 0.17));
+ 
+     if (role === PartRole.EYE_CLOSED) {
+       opacity = computeClosedEyeOpacity(part.meta.opacity, eyeClosedF);
+@@ -1782,9 +1791,19 @@ export class Live2DWebGLRenderer {
+ 
+     const rootX = part.rootX;
+     const rootY = part.rootY;
++    // Sample the existing paired springs. The parent mesh stays continuous at
++    // the cut, then each loose end swings around its own attachment point.
++    const isLock = part.meta.group === 'hair';
++    const motion = isLock
++      ? 0.55 * p.ParamHairSide2 - 0.3 * p.ParamHairFront + 0.45 * p.ParamHairBack2
++      : 0.75 * p.ParamRibbonSway - 0.28 * p.ParamSkirtSway - 0.5 * bzRad;
++    const swing = (part.meta.tipSwing ?? 0) * Math.tanh(motion * 2.2);
+     const boxCx = b.x + b.w * 0.5;
+     const boxCy = b.y + b.h * 0.5;
+     const strandLag = part.hashPhase * 0.14;
++    const pin = part.meta.torsoPinY;
++    const lock = part.meta.rootLockY;
++    const jacket = pin ? this.partMap.get('jacket_torso')?.meta.bounds : undefined;
+     const tailSpine = anchors.tailSpine;
+ 
+     // Precompute unified shoulder/fin/headdress/hair parent anchors for zero-seam sub-parts
+@@ -1848,6 +1867,12 @@ export class Live2DWebGLRenderer {
+ 
+       let x = bx0;
+       let y = by0;
++      if (swing && by0 > rootY) {
++        const weight = Math.min(1, (by0 - rootY) / 14);
++        this.rotate2DInPlace(x, y, rootX, rootY, swing * weight * weight * (3 - 2 * weight));
++        x = this.tmpX;
++        y = this.tmpY;
++      }
+       if (bustSoft) {
+         this.applyBustFieldInPlace(bx0, by0);
+         x = this.tmpX;
+@@ -1889,10 +1914,7 @@ export class Live2DWebGLRenderer {
+           break;
+         }
+         case PartRole.JACKET_TORSO: {
+-          const lapelSpread =
+-            (u - 0.5) * (breath * 7.8 + Math.abs(bx) * 3.5) * (0.35 + v * 0.65);
+-          const hemFloat = p.ParamSkirtSway * 7.0 * v * Math.sqrt(v);
+-          x += lapelSpread + hemFloat;
++          x += this.lapelShift(u, v, p.ParamSkirtSway);
+           this.evalBodyPointInPlace(x, y, 1.1, true);
+           x = this.tmpX;
+           y = this.tmpY;
+@@ -2207,7 +2229,7 @@ export class Live2DWebGLRenderer {
+         case PartRole.EYE_SCLERA: {
+           const open = isLeftPart ? openL : openR;
+           const smile = isLeftPart ? smileL : smileR;
+-          const eyeCy = b.y + b.h * 0.58;
++          const eyeCy = lid ?? b.y + b.h * 0.58;
+           const lidScaleY = 0.05 + Math.max(0.04, open) * 0.95;
+           y = eyeCy + (y - eyeCy) * lidScaleY;
+           if (smile > 0.01 && v > 0.50) {
+@@ -2325,7 +2347,8 @@ export class Live2DWebGLRenderer {
+           const closeAmt = Math.max(0, 1 - open);
+           const wideAmt = Math.max(0, open - 1);
+           const dropCurve = evalBezierPath1D(u, 0.55, 1.12, 1.12, 0.55);
+-          y += closeAmt * 18.0 * dropCurve - wideAmt * 4.5 * dropCurve;
++          const travel = lid === undefined ? 18 : lid - rootY;
++          y += closeAmt * travel * dropCurve - wideAmt * 4.5 * dropCurve;
+           if (smile > 0.01) {
+             const smileArc = evalBezierPath1D(u, 0.15, -0.45, -0.45, 0.15);
+             y += smile * 3.2 * smileArc;
+@@ -2343,6 +2366,7 @@ export class Live2DWebGLRenderer {
+         case PartRole.EYE_LASHES_LOWER: {
+           const smile = isLeftPart ? smileL : smileR;
+           const arch = evalBezierPath1D(u, 0.1, 1.0, 1.0, 0.1);
++          if (lid !== undefined) y += (lid - rootY) * (1 - openAmount) * arch;
+           y -= smile * 4.2 * arch;
+           const sideSign = isLeftPart ? 1 : -1;
+           x = boxCx + (x - boxCx) * (1 - Math.max(0, -ax * sideSign) * 0.10);
+@@ -2368,7 +2392,8 @@ export class Live2DWebGLRenderer {
+         case PartRole.EYE_CLOSED: {
+           const smile = isLeftPart ? smileL : smileR;
+           const arch = evalBezierPath1D(u, 0.1, 1.1, 1.1, 0.1);
+-          y += (0.55 - smile) * 6.0 * arch;
++          y += lid === undefined ? (0.55 - smile) * 6.0 * arch
++            : lid - rootY + (0.56 - smile) * 10.0 * arch;
+           const sideSign = isLeftPart ? 1 : -1;
+           x = boxCx + (x - boxCx) * (1 - Math.max(0, -ax * sideSign) * 0.10);
+           this.applyHeadTransformInPlace(x, y, 0.73, 0.69, 0.05);
+@@ -2476,6 +2501,16 @@ export class Live2DWebGLRenderer {
+           this.applyHeadTransformInPlace(this.tmpX, this.tmpY, parallaxX, 0.76, 0.05);
+           x = this.tmpX;
+           y = this.tmpY;
++          // Follow the lapel at the clasp, while the roots stay in head space.
++          if (pin && jacket && by0 > pin[0]) {
++            const t = Math.min(1, (by0 - pin[0]) / (pin[1] - pin[0]));
++            const weight = t * t * (3 - 2 * t);
++            const ju = (bx0 - jacket.x) / jacket.w;
++            const jv = Math.max(0, (by0 - jacket.y) / jacket.h);
++            this.evalBodyPointInPlace(bx0 + this.lapelShift(ju, jv, p.ParamSkirtSway), by0, 1.1, true);
++            x += (this.tmpX - x) * weight;
++            y += (this.tmpY - y) * weight;
++          }
+           break;
+         }
+         case PartRole.HAIR_BANGS: {
+@@ -2547,6 +2582,14 @@ export class Live2DWebGLRenderer {
+         }
+       }
+ 
++      // Adjacent UV regions at a clasp must share position, parallax and rotation.
++      if (lock && by0 < lock[1]) {
++        const t = Math.max(0, (by0 - lock[0]) / (lock[1] - lock[0]));
++        const free = t * t * (3 - 2 * t);
++        this.applyHeadTransformInPlace(bx0, by0, 0.76, 0.74, 0.05);
++        x = this.tmpX + free * (x - this.tmpX);
++        y = this.tmpY + free * (y - this.tmpY);
++      }
+       dst[i] = x;
+       dst[i + 1] = y;
+     }
+diff --git a/src/types/live2d.ts b/src/types/live2d.ts
+index bf4e853..3a7bdcc 100644
+--- a/src/types/live2d.ts
++++ b/src/types/live2d.ts
+@@ -94,6 +94,14 @@ export interface Live2DPartMeta {
+   visible: boolean;
+   opacity: number;
+   clipBy?: string;
++  /** Canvas Y interval over which a lock of hair becomes fixed to clothing. */
++  torsoPinY?: [number, number];
++  /** Canvas Y range blending a shared crown transform into free hair motion. */
++  rootLockY?: [number, number];
++  /** Closed eyelid contact height in canvas coordinates. */
++  lidLineY?: number;
++  /** Extra pendulum amplitude in radians below this part's pivot. */
++  tipSwing?: number;
+ }
+ 
+ export interface ExpressionPreset {
